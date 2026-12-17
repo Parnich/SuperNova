@@ -1,11 +1,18 @@
 package dev.supernova.mobile
 
+import android.Manifest
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,6 +34,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -43,16 +52,39 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.EncodeHintType
+import com.google.zxing.FormatException
+import com.google.zxing.LuminanceSource
+import com.google.zxing.NotFoundException
+import com.google.zxing.ChecksumException
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.qrcode.QRCodeReader
+import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.common.HybridBinarizer
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Collections
@@ -60,6 +92,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 private const val PREFS_NAME = "supernova_preferences"
 private const val PREF_NICKNAME = "nickname"
@@ -76,7 +109,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class AppScreen { HOME, HOST, JOIN, VERIFY, CHAT }
+private enum class AppScreen { HOME, HOST, JOIN, SCAN, VERIFY, CHAT }
 
 private data class NativeSessionInfo(
     val sessionId: Long,
@@ -378,6 +411,26 @@ private fun SuperNovaApp(context: Context) {
                     status = ""
                 },
                 onConnect = { connectToRoom() },
+                onScanQr = {
+                    screen = AppScreen.SCAN
+                    status = ""
+                },
+            )
+            AppScreen.SCAN -> QrScannerScreen(
+                onQrScanned = { rawValue ->
+                    val parsedAddress = parseJoinQr(rawValue)
+                    screen = AppScreen.JOIN
+                    if (parsedAddress != null) {
+                        joinAddress = parsedAddress
+                        status = "QR распознан. Проверьте адрес и нажмите «Подключиться»."
+                    } else {
+                        status = "Это не QR-код подключения SuperNova."
+                    }
+                },
+                onBack = {
+                    screen = AppScreen.JOIN
+                    status = ""
+                },
             )
             AppScreen.VERIFY -> VerifyScreen(
                 peerName = session?.peerName.orEmpty(),
@@ -486,23 +539,61 @@ private fun HomeScreen(
 
 @Composable
 private fun HostScreen(address: String, status: String, onBack: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
-        TextButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = null); Text("  Назад") }
-        Text("Комната создана", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+    val qrPayload = remember(address) { buildJoinQr(address) }
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        TextButton(onClick = onBack) {
+            Icon(Icons.Default.ArrowBack, contentDescription = null)
+            Text("  Назад")
+        }
+        Text(
+            "Комната создана",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.Bold,
+        )
         Spacer(Modifier.height(12.dp))
-        Text("Включите точку доступа Wi-Fi и подключите к ней второй телефон.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(24.dp))
+        Text(
+            "Подключите второй телефон к этой точке доступа Wi-Fi.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(20.dp))
+        if (qrPayload != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                shape = RoundedCornerShape(20.dp),
+            ) {
+                QrCodeImage(qrPayload, Modifier.padding(12.dp).size(220.dp))
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "Отсканируйте QR-код вторым телефоном",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        } else {
+            Text(
+                "QR-код пока недоступен. Проверьте подключение к точке доступа Wi-Fi.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.height(20.dp))
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(Modifier.padding(20.dp)) {
-                Text("Адрес для подключения", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Column(Modifier.padding(16.dp)) {
+                Text(
+                    "Адрес для подключения",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Spacer(Modifier.height(8.dp))
                 Text(address, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Text("TCP · Порт $DEFAULT_PORT", color = MaterialTheme.colorScheme.primary)
             }
         }
-        Spacer(Modifier.height(20.dp))
-        Text(status, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(12.dp))
+        Text(status, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -513,6 +604,7 @@ private fun JoinScreen(
     status: String,
     onBack: () -> Unit,
     onConnect: () -> Unit,
+    onScanQr: () -> Unit,
 ) {
     Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
         TextButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = null); Text("  Назад") }
@@ -520,6 +612,11 @@ private fun JoinScreen(
         Spacer(Modifier.height(12.dp))
         Text("Введите IP телефона, который создал комнату.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(20.dp))
+        OutlinedButton(onClick = onScanQr, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Default.QrCodeScanner, contentDescription = null)
+            Text("  Сканировать QR-код")
+        }
+        Spacer(Modifier.height(16.dp))
         OutlinedTextField(
             value = address,
             onValueChange = onAddressChange,
@@ -534,6 +631,275 @@ private fun JoinScreen(
         Spacer(Modifier.height(12.dp))
         Text(status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
     }
+}
+
+
+@Composable
+private fun QrCodeImage(payload: String, modifier: Modifier = Modifier) {
+    val bitmap = remember(payload) { createQrBitmap(payload) }
+    Image(
+        bitmap = bitmap.asImageBitmap(),
+        contentDescription = "QR-код подключения SuperNova",
+        modifier = modifier,
+    )
+}
+
+private fun createQrBitmap(payload: String): Bitmap {
+    val matrix = QRCodeWriter().encode(
+        payload,
+        BarcodeFormat.QR_CODE,
+        640,
+        640,
+        mapOf(EncodeHintType.MARGIN to 2),
+    )
+    val pixels = IntArray(matrix.width * matrix.height)
+    for (y in 0 until matrix.height) {
+        for (x in 0 until matrix.width) {
+            pixels[y * matrix.width + x] =
+                if (matrix.get(x, y)) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+        }
+    }
+    return Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.ARGB_8888).apply {
+        setPixels(pixels, 0, matrix.width, 0, 0, matrix.width, matrix.height)
+    }
+}
+
+private fun buildJoinQr(address: String): String? {
+    val parts = address.split(":")
+    if (parts.size != 2) return null
+    val host = parts[0]
+    val port = parts[1].toIntOrNull() ?: return null
+    if (!isPrivateIpv4(host) || port !in 1..65535) return null
+    return JSONObject()
+        .put("app", "SuperNova")
+        .put("version", 1)
+        .put("host", host)
+        .put("port", port)
+        .toString()
+}
+
+private fun parseJoinQr(rawValue: String): String? {
+    val payload = try {
+        JSONObject(rawValue)
+    } catch (_: Exception) {
+        return null
+    }
+    if (payload.optString("app") != "SuperNova" || payload.optInt("version") != 1) return null
+
+    val host = payload.optString("host").trim()
+    val port = payload.optInt("port", -1)
+    if (!isPrivateIpv4(host) || port !in 1..65535) return null
+    return "$host:$port"
+}
+
+private fun isPrivateIpv4(value: String): Boolean {
+    val octets = value.split(".")
+    if (octets.size != 4) return false
+    val numbers = octets.map { part ->
+        if (part.isEmpty() || !part.all(Char::isDigit)) return false
+        part.toIntOrNull()?.takeIf { it in 0..255 } ?: return false
+    }
+    val first = numbers[0]
+    val second = numbers[1]
+    return first == 10 ||
+        (first == 172 && second in 16..31) ||
+        (first == 192 && second == 168)
+}
+
+
+@Composable
+private fun QrScannerScreen(
+    onQrScanned: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findComponentActivity() }
+    var cameraGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED,
+        )
+    }
+    var scanError by remember { mutableStateOf<String?>(null) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted -> cameraGranted = granted }
+
+    Column(
+        Modifier.fillMaxSize().padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) {
+                Icon(Icons.Default.ArrowBack, contentDescription = null)
+                Text("  Назад")
+            }
+        }
+        Text("Сканировать QR-код", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(12.dp))
+        Text(
+            "Наведите камеру на QR-код комнаты SuperNova.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(16.dp))
+
+        when {
+            !cameraGranted -> {
+                Spacer(Modifier.weight(1f))
+                Text("Для сканирования нужен доступ к камере.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
+                    Text("Разрешить камеру")
+                }
+                Spacer(Modifier.weight(1f))
+            }
+            activity == null -> {
+                Spacer(Modifier.weight(1f))
+                Text("Не удалось получить доступ к камере устройства.")
+                Spacer(Modifier.weight(1f))
+            }
+            else -> {
+                val previewView = remember(context) {
+                    PreviewView(context).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+                }
+                val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
+                val providerRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+                val scanDelivered = remember { AtomicBoolean(false) }
+                val scannerActive = remember { AtomicBoolean(true) }
+                val lastScanAt = remember { AtomicLong(0L) }
+                val latestOnQrScanned by rememberUpdatedState(onQrScanned)
+
+                LaunchedEffect(previewView, activity) {
+                    val providerFuture = ProcessCameraProvider.getInstance(context)
+                    providerFuture.addListener({
+                        runCatching {
+                            val provider = providerFuture.get()
+                            if (!scannerActive.get()) return@runCatching
+                            providerRef.set(provider)
+
+                            val preview = Preview.Builder().build().also {
+                                it.setSurfaceProvider(previewView.surfaceProvider)
+                            }
+                            val analysis = ImageAnalysis.Builder()
+                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                .build()
+                            analysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                                try {
+                                    val now = System.currentTimeMillis()
+                                    val shouldAnalyze = scannerActive.get() &&
+                                        !scanDelivered.get() &&
+                                        now - lastScanAt.get() >= 250L
+                                    if (shouldAnalyze) {
+                                        lastScanAt.set(now)
+                                        val value = runCatching { decodeQrFromImage(imageProxy) }.getOrNull()
+                                        if (value != null && scannerActive.get() &&
+                                            scanDelivered.compareAndSet(false, true)
+                                        ) {
+                                            Handler(Looper.getMainLooper()).post {
+                                                if (scannerActive.get()) latestOnQrScanned(value)
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    imageProxy.close()
+                                }
+                            }
+                            provider.unbindAll()
+                            provider.bindToLifecycle(
+                                activity,
+                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                preview,
+                                analysis,
+                            )
+                        }.onFailure { error ->
+                            scanError = error.localizedMessage ?: "Не удалось запустить камеру."
+                        }
+                    }, ContextCompat.getMainExecutor(context))
+                }
+
+                DisposableEffect(previewView) {
+                    onDispose {
+                        scannerActive.set(false)
+                        providerRef.getAndSet(null)?.unbindAll()
+                        cameraExecutor.shutdownNow()
+                    }
+                }
+
+                AndroidView(
+                    factory = { previewView },
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    scanError ?: "Сканер готов",
+                    color = if (scanError == null) MaterialTheme.colorScheme.onSurfaceVariant
+                    else MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+}
+
+private fun decodeQrFromImage(imageProxy: ImageProxy): String? {
+    val image = imageProxy.image ?: return null
+    val plane = image.planes.firstOrNull() ?: return null
+    val width = image.width
+    val height = image.height
+    val rowStride = plane.rowStride
+    val pixelStride = plane.pixelStride
+    val yBuffer = plane.buffer.duplicate()
+    val baseOffset = yBuffer.position()
+    val luminance = ByteArray(width * height)
+
+    if (pixelStride == 1) {
+        for (row in 0 until height) {
+            yBuffer.position(baseOffset + row * rowStride)
+            yBuffer.get(luminance, row * width, width)
+        }
+    } else {
+        for (row in 0 until height) {
+            for (column in 0 until width) {
+                luminance[row * width + column] =
+                    yBuffer.get(baseOffset + row * rowStride + column * pixelStride)
+            }
+        }
+    }
+
+    var source: LuminanceSource = PlanarYUVLuminanceSource(
+        luminance,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height,
+        false,
+    )
+    val hints = mapOf(DecodeHintType.TRY_HARDER to true)
+    repeat(4) {
+        try {
+            return QRCodeReader().decode(BinaryBitmap(HybridBinarizer(source)), hints).text
+        } catch (_: NotFoundException) {
+            // Try the next image rotation.
+        } catch (_: ChecksumException) {
+            // The camera frame was not clear enough; wait for another frame.
+        } catch (_: FormatException) {
+            // Ignore malformed frames while scanning.
+        }
+        source = runCatching { source.rotateCounterClockwise() }.getOrElse { return null }
+    }
+    return null
+}
+
+private fun Context.findComponentActivity(): ComponentActivity? {
+    var current: Context = this
+    while (current is ContextWrapper) {
+        if (current is ComponentActivity) return current
+        current = current.baseContext
+    }
+    return current as? ComponentActivity
 }
 
 @Composable
@@ -652,7 +1018,9 @@ private fun findHotspotIpv4(): String? {
         interfaces.asSequence()
             .flatMap { Collections.list(it.inetAddresses).asSequence() }
             .filterIsInstance<Inet4Address>()
-            .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+            .firstOrNull {
+                !it.isLoopbackAddress && !it.isLinkLocalAddress && isPrivateIpv4(it.hostAddress ?: "")
+            }
             ?.hostAddress
     } catch (_: Exception) {
         null

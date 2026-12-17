@@ -14,8 +14,8 @@ android {
         // different purposes; compiling against API 37 does not opt into
         // Android 17 runtime behavior by itself.
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
     }
 
     sourceSets["main"].jniLibs.srcDir("src/main/jniLibs")
@@ -34,4 +34,10 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // Offline QR generation and camera scanning.
+    implementation("com.google.zxing:core:3.5.4")
+    implementation("androidx.camera:camera-camera2:1.7.0")
+    implementation("androidx.camera:camera-lifecycle:1.7.0")
+    implementation("androidx.camera:camera-view:1.7.0")
 }
