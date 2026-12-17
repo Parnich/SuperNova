@@ -14,15 +14,18 @@ use hkdf::Hkdf;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    sync::{atomic::{AtomicBool, Ordering}, Mutex as StdMutex},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Mutex as AsyncMutex},
     time::{timeout, Duration},
 };
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const PROTOCOL_VERSION: u8 = 1;
 const MAX_FRAME_SIZE: usize = 64 * 1024;
@@ -361,9 +364,10 @@ struct OutgoingMessage {
 pub struct Session {
     peer_name: String,
     fingerprint: String,
-    trusted: bool,
+    trusted: AtomicBool,
     outgoing: mpsc::Sender<OutgoingMessage>,
-    incoming: mpsc::Receiver<String>,
+    incoming: AsyncMutex<mpsc::Receiver<String>>,
+    tasks: StdMutex<Option<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)>>,
 }
 
 impl Session {
@@ -376,13 +380,13 @@ impl Session {
         let (mut reader, mut writer) = stream.into_split();
         let send_prefix = if local_is_host { *b"HOST" } else { *b"CLNT" };
         let recv_prefix = if local_is_host { *b"CLNT" } else { *b"HOST" };
-        let write_key = material.key.0;
-        let read_key = material.key.0;
+        let write_key = Zeroizing::new(material.key.0);
+        let read_key = Zeroizing::new(material.key.0);
         let (out_tx, mut out_rx) = mpsc::channel::<OutgoingMessage>(64);
         let (in_tx, in_rx) = mpsc::channel::<String>(64);
 
-        tokio::spawn(async move {
-            let cipher = match ChaCha20Poly1305::new_from_slice(&write_key) {
+        let send_task = tokio::spawn(async move {
+            let cipher = match ChaCha20Poly1305::new_from_slice(&write_key[..]) {
                 Ok(cipher) => cipher,
                 Err(_) => return,
             };
@@ -412,8 +416,8 @@ impl Session {
             }
         });
 
-        tokio::spawn(async move {
-            let cipher = match ChaCha20Poly1305::new_from_slice(&read_key) {
+        let receive_task = tokio::spawn(async move {
+            let cipher = match ChaCha20Poly1305::new_from_slice(&read_key[..]) {
                 Ok(cipher) => cipher,
                 Err(_) => return,
             };
@@ -442,14 +446,15 @@ impl Session {
             }
         });
 
-        // The key's zeroizing wrapper is dropped after its bytes have been
-        // copied into the read/write task-owned arrays.
+        // The original key and the task-owned copies are zeroized when their
+        // respective owners are dropped.
         Ok(Self {
             peer_name,
             fingerprint: material.fingerprint,
-            trusted: false,
+            trusted: AtomicBool::new(false),
             outgoing: out_tx,
-            incoming: in_rx,
+            incoming: AsyncMutex::new(in_rx),
+            tasks: StdMutex::new(Some((send_task, receive_task))),
         })
     }
 
@@ -462,23 +467,23 @@ impl Session {
     }
 
     pub fn is_trusted(&self) -> bool {
-        self.trusted
+        self.trusted.load(Ordering::Acquire)
     }
 
     /// Confirm only after the user has compared fingerprints on both phones
     /// through a separate trusted channel or face-to-face.
-    pub fn confirm_peer_fingerprint(&mut self, other_device_fingerprint: &str) -> Result<()> {
+    pub fn confirm_peer_fingerprint(&self, other_device_fingerprint: &str) -> Result<()> {
         let entered = normalize_fingerprint(other_device_fingerprint);
         let expected = normalize_fingerprint(&self.fingerprint);
         if entered != expected {
             bail!("fingerprint mismatch; do not send messages on this session");
         }
-        self.trusted = true;
+        self.trusted.store(true, Ordering::Release);
         Ok(())
     }
 
     pub async fn send(&self, text: impl Into<String>) -> Result<()> {
-        if !self.trusted {
+        if !self.is_trusted() {
             bail!("verify the peer fingerprint before sending messages");
         }
         let text = text.into();
@@ -502,8 +507,22 @@ impl Session {
             .map_err(|reason| anyhow!(reason))
     }
 
-    pub async fn recv(&mut self) -> Option<String> {
-        self.incoming.recv().await
+    pub async fn recv(&self) -> Option<String> {
+        self.incoming.lock().await.recv().await
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Both TCP halves are owned by background tasks. Abort them when the
+        // mobile UI closes a session so repeated reconnects do not leak tasks
+        // waiting on a peer that may never send another frame.
+        if let Ok(tasks) = self.tasks.get_mut() {
+            if let Some((send_task, receive_task)) = tasks.take() {
+                send_task.abort();
+                receive_task.abort();
+            }
+        }
     }
 }
 
@@ -555,8 +574,8 @@ mod tests {
         let client_task = tokio::spawn(async move { connect(address, &client_identity).await });
         let request = host.accept_request().await?;
         assert_eq!(request.peer_name(), "Client");
-        let mut host_session = request.accept(&host_identity).await?;
-        let mut client_session = client_task.await??;
+        let host_session = request.accept(&host_identity).await?;
+        let client_session = client_task.await??;
 
         assert_eq!(host_session.fingerprint(), client_session.fingerprint());
         assert!(host_session.send("blocked before verification").await.is_err());
@@ -572,3 +591,6 @@ mod tests {
         Ok(())
     }
 }
+
+// Android JNI adapter. Kept in a separate module so the transport core stays readable.
+mod jni_bridge;
