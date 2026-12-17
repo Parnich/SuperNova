@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -167,6 +168,7 @@ private fun SuperNovaApp(context: Context) {
     val activeHostId = remember { AtomicLong(-1L) }
     val activeSessionId = remember { AtomicLong(-1L) }
     val hostWanted = remember { AtomicBoolean(false) }
+    val discoveryHost = remember { AtomicReference<LanDiscoveryHost?>(null) }
 
     var nickname by remember { mutableStateOf(preferences.getString(PREF_NICKNAME, "") ?: "") }
     var screen by remember { mutableStateOf(AppScreen.HOME) }
@@ -178,6 +180,8 @@ private fun SuperNovaApp(context: Context) {
     var fingerprintInput by remember { mutableStateOf("") }
     var messageInput by remember { mutableStateOf("") }
     var chatLines by remember { mutableStateOf(listOf<ChatLine>()) }
+    var discoveredRooms by remember { mutableStateOf(emptyList<DiscoveredRoom>()) }
+    var isSearchingRooms by remember { mutableStateOf(false) }
 
     fun saveNickname(): String? {
         val clean = nickname.trim()
@@ -267,6 +271,9 @@ private fun SuperNovaApp(context: Context) {
                 runCatching { NativeBridge.nativeStopHost(id) }
                 return@background
             }
+            discoveryHost.getAndSet(
+                LanDiscoveryHost(cleanNick) { message -> handler.post { status = message } },
+            )?.close()
             val localIp = findHotspotIpv4()
             handler.post {
                 hostAddress = localIp?.let { "$it:$DEFAULT_PORT" } ?: "IP не найден · порт $DEFAULT_PORT"
@@ -296,12 +303,18 @@ private fun SuperNovaApp(context: Context) {
                     }
                 }
             }
+            if (activeHostId.compareAndSet(id, -1L)) {
+                hostWanted.set(false)
+                discoveryHost.getAndSet(null)?.close()
+                handler.post { status = "Комната остановлена." }
+            }
         }
     }
 
     fun approvePeer(peer: PendingPeer) {
         val hostId = activeHostId.get()
         val cleanNick = saveNickname() ?: return
+        discoveryHost.getAndSet(null)?.close()
         pendingPeer = null
         status = "Принимаем подключение…"
         background {
@@ -311,6 +324,31 @@ private fun SuperNovaApp(context: Context) {
             activeHostId.compareAndSet(hostId, -1L)
             hostWanted.set(false)
             enterSession(info)
+        }
+    }
+
+    fun searchNearbyRooms() {
+        isSearchingRooms = true
+        discoveredRooms = emptyList()
+        status = "Ищем комнаты в этой Wi-Fi сети…"
+        background {
+            try {
+                val rooms = LanRoomDiscovery.findRooms()
+                handler.post {
+                    discoveredRooms = rooms
+                    isSearchingRooms = false
+                    status = if (rooms.isEmpty()) {
+                        "Комнаты не найдены. Можно подключиться по QR или IP."
+                    } else {
+                        "Найдено комнат: ${rooms.size}. Выберите нужную."
+                    }
+                }
+            } catch (error: Exception) {
+                handler.post {
+                    isSearchingRooms = false
+                    status = error.localizedMessage ?: "Не удалось выполнить поиск в локальной сети."
+                }
+            }
         }
     }
 
@@ -356,6 +394,7 @@ private fun SuperNovaApp(context: Context) {
 
     fun stopAndReturnHome() {
         hostWanted.set(false)
+        discoveryHost.getAndSet(null)?.close()
         val hostId = activeHostId.getAndSet(-1L)
         val sessionId = activeSessionId.getAndSet(-1L)
         background {
@@ -372,6 +411,7 @@ private fun SuperNovaApp(context: Context) {
         onDispose {
             alive.set(false)
             hostWanted.set(false)
+            discoveryHost.getAndSet(null)?.close()
             val sessionId = activeSessionId.getAndSet(-1L)
             val hostId = activeHostId.getAndSet(-1L)
             if (sessionId > 0) runCatching { NativeBridge.nativeCloseSession(sessionId) }
@@ -414,6 +454,13 @@ private fun SuperNovaApp(context: Context) {
                 onScanQr = {
                     screen = AppScreen.SCAN
                     status = ""
+                },
+                discoveredRooms = discoveredRooms,
+                isSearching = isSearchingRooms,
+                onSearchNearby = { searchNearbyRooms() },
+                onSelectDiscovered = { room ->
+                    joinAddress = room.address
+                    status = "Адрес найден. Проверьте его и нажмите «Подключиться»."
                 },
             )
             AppScreen.SCAN -> QrScannerScreen(
@@ -605,6 +652,10 @@ private fun JoinScreen(
     onBack: () -> Unit,
     onConnect: () -> Unit,
     onScanQr: () -> Unit,
+    discoveredRooms: List<DiscoveredRoom>,
+    isSearching: Boolean,
+    onSearchNearby: () -> Unit,
+    onSelectDiscovered: (DiscoveredRoom) -> Unit,
 ) {
     Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
         TextButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = null); Text("  Назад") }
@@ -615,6 +666,35 @@ private fun JoinScreen(
         OutlinedButton(onClick = onScanQr, modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Default.QrCodeScanner, contentDescription = null)
             Text("  Сканировать QR-код")
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = onSearchNearby,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !isSearching,
+        ) {
+            Icon(Icons.Default.Search, contentDescription = null)
+            Text(if (isSearching) "  Ищем рядом…" else "  Найти рядом")
+        }
+        if (discoveredRooms.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text("Найденные комнаты", style = MaterialTheme.typography.labelLarge)
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 180.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(discoveredRooms, key = { it.address }) { room ->
+                    OutlinedButton(
+                        onClick = { onSelectDiscovered(room) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Text("@${room.nickname}", fontWeight = FontWeight.SemiBold)
+                            Text(room.address, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
         }
         Spacer(Modifier.height(16.dp))
         OutlinedTextField(
