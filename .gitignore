@@ -1,2 +1,7 @@
 /target
+**/target/
 .idea
+**/build/
+.gradle/
+local.properties
+.kotlin
