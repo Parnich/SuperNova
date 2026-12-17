@@ -107,10 +107,19 @@ private data class ChatLine(val author: String, val text: String, val mine: Bool
 private fun SuperNovaTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = androidx.compose.material3.darkColorScheme(
-            primary = Color(0xFFB69CFF),
-            secondary = Color(0xFF79D4C5),
-            background = Color(0xFF101019),
-            surface = Color(0xFF1B1B29),
+            primary = Color(0xFF9ADBB0),
+            onPrimary = Color(0xFF102017),
+            primaryContainer = Color(0xFF285238),
+            onPrimaryContainer = Color(0xFFD8F3DE),
+            secondary = Color(0xFFB5E5C4),
+            onSecondary = Color(0xFF14251A),
+            background = Color(0xFF0B130E),
+            onBackground = Color(0xFFE7F1E9),
+            surface = Color(0xFF131F17),
+            onSurface = Color(0xFFE7F1E9),
+            surfaceVariant = Color(0xFF1E2C23),
+            onSurfaceVariant = Color(0xFFB5C8B9),
+            outline = Color(0xFF637B69),
         ),
         content = content,
     )
@@ -128,7 +137,7 @@ private fun SuperNovaApp(context: Context) {
 
     var nickname by remember { mutableStateOf(preferences.getString(PREF_NICKNAME, "") ?: "") }
     var screen by remember { mutableStateOf(AppScreen.HOME) }
-    var status by remember { mutableStateOf("Локальный чат без интернета") }
+    var status by remember { mutableStateOf("") }
     var hostAddress by remember { mutableStateOf("Определяем адрес Wi-Fi…") }
     var joinAddress by remember { mutableStateOf("") }
     var pendingPeer by remember { mutableStateOf<PendingPeer?>(null) }
@@ -323,7 +332,7 @@ private fun SuperNovaApp(context: Context) {
         session = null
         pendingPeer = null
         screen = AppScreen.HOME
-        status = "Соединение закрыто."
+        status = ""
     }
 
     DisposableEffect(Unit) {
@@ -338,13 +347,16 @@ private fun SuperNovaApp(context: Context) {
         }
     }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF101019)) {
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         when (screen) {
             AppScreen.HOME -> HomeScreen(
                 nickname = nickname,
-                onNicknameChange = { nickname = it.take(32) },
+                onNicknameChange = { value ->
+                    val cleanValue = value.take(32)
+                    nickname = cleanValue
+                    preferences.edit().putString(PREF_NICKNAME, cleanValue).apply()
+                },
                 status = status,
-                onSaveNickname = { saveNickname() },
                 onCreateRoom = { createRoom() },
                 onJoinRoom = {
                     saveNickname()
@@ -361,7 +373,10 @@ private fun SuperNovaApp(context: Context) {
                 address = joinAddress,
                 onAddressChange = { joinAddress = it },
                 status = status,
-                onBack = { screen = AppScreen.HOME },
+                onBack = {
+                    screen = AppScreen.HOME
+                    status = ""
+                },
                 onConnect = { connectToRoom() },
             )
             AppScreen.VERIFY -> VerifyScreen(
@@ -409,56 +424,63 @@ private fun HomeScreen(
     nickname: String,
     onNicknameChange: (String) -> Unit,
     status: String,
-    onSaveNickname: () -> Unit,
     onCreateRoom: () -> Unit,
     onJoinRoom: () -> Unit,
 ) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 32.dp),
-        verticalArrangement = Arrangement.Center,
+        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text("SuperNova", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold, color = Color(0xFFF5F2FF))
-        Text("LOCAL · ENCRYPTED · NO INTERNET", style = MaterialTheme.typography.labelSmall, color = Color(0xFFAAA5BC))
-        Spacer(Modifier.height(32.dp))
-        OutlinedTextField(
-            value = nickname,
-            onValueChange = onNicknameChange,
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Ваш ник") },
-            singleLine = true,
-            shape = RoundedCornerShape(16.dp),
-            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None),
-        )
-        TextButton(onClick = onSaveNickname) { Text("Сохранить ник") }
-        Spacer(Modifier.height(12.dp))
-        Text(
-            "Перед созданием комнаты включите точку доступа Wi-Fi в настройках Android.",
-            style = MaterialTheme.typography.bodySmall,
-            color = Color(0xFFAAA5BC),
-        )
-        Spacer(Modifier.height(20.dp))
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF1B1B29)),
-            shape = RoundedCornerShape(20.dp),
-        ) {
-            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = onCreateRoom, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.WifiTethering, contentDescription = null)
-                    Text("  Создать комнату")
-                }
-                OutlinedButton(onClick = onJoinRoom, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.Search, contentDescription = null)
-                    Text("  Подключиться")
+        Spacer(Modifier.weight(1f))
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                "SuperNova",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            Spacer(Modifier.height(28.dp))
+            OutlinedTextField(
+                value = nickname,
+                onValueChange = onNicknameChange,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Ваш ник") },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None),
+            )
+            Spacer(Modifier.height(16.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(20.dp),
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(onClick = onCreateRoom, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.WifiTethering, contentDescription = null)
+                        Text("  Создать комнату")
+                    }
+                    OutlinedButton(onClick = onJoinRoom, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.Search, contentDescription = null)
+                        Text("  Подключиться")
+                    }
                 }
             }
+            if (status.isNotBlank()) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
-        Spacer(Modifier.height(20.dp))
-        Icon(Icons.Default.Lock, contentDescription = "Зашифрованный локальный чат", tint = Color(0xFF79D4C5))
-        Spacer(Modifier.height(8.dp))
-        Text(status, style = MaterialTheme.typography.bodySmall, color = Color(0xFFAAA5BC))
-        Text("Без аккаунта · Без облака · Wi-Fi hotspot", style = MaterialTheme.typography.labelSmall, color = Color(0xFF777287))
+        Spacer(Modifier.weight(1f))
+        Text(
+            "Сделано на основе ядра SuperNova by Parnich",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -468,20 +490,19 @@ private fun HostScreen(address: String, status: String, onBack: () -> Unit) {
         TextButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = null); Text("  Назад") }
         Text("Комната создана", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
-        Text("Подключите второй телефон к вашей точке доступа Wi-Fi.", color = Color(0xFFAAA5BC))
+        Text("Включите точку доступа Wi-Fi и подключите к ней второй телефон.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(24.dp))
-        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1B1B29))) {
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(Modifier.padding(20.dp)) {
-                Text("АДРЕС ДЛЯ ПОДКЛЮЧЕНИЯ", style = MaterialTheme.typography.labelSmall, color = Color(0xFFAAA5BC))
+                Text("Адрес для подключения", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(8.dp))
                 Text(address, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Text("TCP · Порт $DEFAULT_PORT", color = Color(0xFF79D4C5))
+                Text("TCP · Порт $DEFAULT_PORT", color = MaterialTheme.colorScheme.primary)
             }
         }
         Spacer(Modifier.height(20.dp))
-        Text(status, color = Color(0xFFAAA5BC))
+        Text(status, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(12.dp))
-        Text("Пока что подключение выполняется вручную по IP. QR и поиск устройств добавим следующим шагом.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF777287))
     }
 }
 
@@ -497,7 +518,7 @@ private fun JoinScreen(
         TextButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = null); Text("  Назад") }
         Text("Подключиться", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
-        Text("Введите локальный IP телефона, который создал комнату.", color = Color(0xFFAAA5BC))
+        Text("Введите IP телефона, который создал комнату.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(20.dp))
         OutlinedTextField(
             value = address,
@@ -511,7 +532,7 @@ private fun JoinScreen(
         Spacer(Modifier.height(16.dp))
         Button(onClick = onConnect, modifier = Modifier.fillMaxWidth()) { Text("Подключиться") }
         Spacer(Modifier.height(12.dp))
-        Text(status, color = Color(0xFFAAA5BC), style = MaterialTheme.typography.bodySmall)
+        Text(status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -529,11 +550,11 @@ private fun VerifyScreen(
         TextButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = null); Text("  Отключиться") }
         Text("Проверка собеседника", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
-        Text("Вы подключились к @$peerName. Перед обменом сообщениями сравните код на обоих телефонах лично.", color = Color(0xFFAAA5BC))
+        Text("Сверьте отпечаток с собеседником по другому каналу связи. Продолжайте, только если коды совпадают.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(20.dp))
-        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1B1B29))) {
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(Modifier.padding(20.dp)) {
-                Text("ОТПЕЧАТОК СЕАНСА", style = MaterialTheme.typography.labelSmall, color = Color(0xFFAAA5BC))
+                Text("Отпечаток сеанса", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(8.dp))
                 Text(fingerprint, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             }
@@ -551,7 +572,7 @@ private fun VerifyScreen(
             Text("Подтвердить совпадение")
         }
         Spacer(Modifier.height(12.dp))
-        Text(status, style = MaterialTheme.typography.bodySmall, color = Color(0xFFAAA5BC))
+        Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -574,9 +595,9 @@ private fun ChatScreen(
             IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = "Отключиться") }
             Column(Modifier.weight(1f)) {
                 Text("@$peerName", fontWeight = FontWeight.Bold)
-                Text(status, style = MaterialTheme.typography.labelSmall, color = Color(0xFF79D4C5))
+                Text(status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
             }
-            Icon(Icons.Default.Lock, contentDescription = "Шифрование активно", tint = Color(0xFF79D4C5))
+            Icon(Icons.Default.Lock, contentDescription = "Шифрование активно", tint = MaterialTheme.colorScheme.primary)
         }
         Spacer(Modifier.height(8.dp))
         LazyColumn(
@@ -592,13 +613,13 @@ private fun ChatScreen(
                     Card(
                         modifier = Modifier.fillMaxWidth(0.85f),
                         colors = CardDefaults.cardColors(
-                            containerColor = if (line.mine) Color(0xFF40345E) else Color(0xFF1B1B29),
+                            containerColor = if (line.mine) Color(0xFF285238) else MaterialTheme.colorScheme.surface,
                         ),
                         shape = RoundedCornerShape(16.dp),
                     ) {
                         Column(Modifier.padding(12.dp)) {
-                            Text(line.author, style = MaterialTheme.typography.labelSmall, color = Color(0xFFB69CFF))
-                            Text(line.text, color = Color(0xFFF5F2FF))
+                            Text(line.author, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            Text(line.text, color = MaterialTheme.colorScheme.onSurface)
                         }
                     }
                 }
@@ -614,7 +635,7 @@ private fun ChatScreen(
             )
             Spacer(Modifier.width(8.dp))
             IconButton(onClick = onSend, enabled = message.isNotBlank()) {
-                Icon(Icons.Default.Send, contentDescription = "Отправить", tint = Color(0xFFB69CFF))
+                Icon(Icons.Default.Send, contentDescription = "Отправить", tint = MaterialTheme.colorScheme.primary)
             }
         }
     }
