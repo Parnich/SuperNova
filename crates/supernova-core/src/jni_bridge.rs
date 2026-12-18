@@ -4,7 +4,7 @@
 //! threads, never from the Compose main thread. The Tokio runtime is owned by
 //! this library and remains alive for the lifetime of the process.
 
-use crate::{connect, Host, Identity, IncomingRequest, Session};
+use crate::{connect_address, Host, Identity, IncomingRequest, Session};
 use anyhow::{anyhow, Context, Result};
 use jni::{
     objects::{JObject, JString},
@@ -14,7 +14,6 @@ use jni::{
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    net::SocketAddr,
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -370,8 +369,11 @@ pub extern "system" fn Java_dev_supernova_mobile_NativeBridge_nativeConnect(
         let nickname = java_string(&mut env, nickname)?;
         let address = java_string(&mut env, address)?;
         let identity = Identity::new(nickname)?;
-        let address: SocketAddr = address.parse().context("address must look like 192.168.1.1:9099")?;
-        let session = runtime().block_on(connect(address, &identity))?;
+        let address = address.trim();
+        if address.is_empty() {
+            anyhow::bail!("address must not be empty");
+        }
+        let session = runtime().block_on(connect_address(address, &identity))?;
         json(&add_session(session)?)
     })();
     return_json(&mut env, result)

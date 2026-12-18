@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{lookup_host, TcpListener, TcpStream},
     sync::{mpsc, oneshot, Mutex as AsyncMutex},
     time::{timeout, Duration},
 };
@@ -177,7 +177,7 @@ impl IncomingRequest {
     }
 }
 
-/// Join a host by its local IPv4/IPv6 socket address.
+/// Join a host by its already-resolved IPv4/IPv6 socket address.
 pub async fn connect(address: SocketAddr, identity: &Identity) -> Result<Session> {
     let mut stream = timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(address))
         .await
@@ -239,6 +239,29 @@ pub async fn connect(address: SocketAddr, identity: &Identity) -> Result<Session
         peer_identity.name().to_owned(),
         false,
     )
+}
+
+/// Resolve and connect to an address such as `100.80.0.10:9099` or
+/// `phone.example.ts.net:9099`. This lets Android use addresses supplied by
+/// mesh VPNs (Tailscale, ZeroTier, NetBird) without embedding a VPN client.
+pub async fn connect_address(address: &str, identity: &Identity) -> Result<Session> {
+    let resolved = timeout(HANDSHAKE_TIMEOUT, lookup_host(address))
+        .await
+        .context("address lookup timed out")??;
+    let addresses: Vec<SocketAddr> = resolved.collect();
+    if addresses.is_empty() {
+        bail!("address did not resolve to any IP addresses");
+    }
+
+    let mut last_error = None;
+    for socket_address in addresses {
+        match connect(socket_address, identity).await {
+            Ok(session) => return Ok(session),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow!("could not connect to the supplied address")))
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -562,6 +585,26 @@ mod tests {
     #[test]
     fn fingerprint_normalization_accepts_spacing() {
         assert_eq!(normalize_fingerprint("AA BB-cc"), "AABBCC");
+    }
+
+    #[tokio::test]
+    async fn mesh_address_connects_through_hostname_resolution() -> Result<()> {
+        let host_identity = Identity::new("Host")?;
+        let client_identity = Identity::new("Client")?;
+        let host = Host::bind("127.0.0.1:0").await?;
+        let address = format!("localhost:{}", host.local_addr()?.port());
+
+        let client_task = tokio::spawn(async move {
+            connect_address(&address, &client_identity).await
+        });
+        let request = timeout(Duration::from_secs(5), host.accept_request())
+            .await
+            .context("hostname client did not reach the host")??;
+        let host_session = request.accept(&host_identity).await?;
+        let client_session = client_task.await??;
+
+        assert_eq!(host_session.fingerprint(), client_session.fingerprint());
+        Ok(())
     }
 
     #[tokio::test]

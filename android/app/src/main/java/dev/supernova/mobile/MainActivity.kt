@@ -6,6 +6,7 @@ import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.ComponentActivity
@@ -173,7 +174,21 @@ private fun SuperNovaApp(context: Context) {
     var nickname by remember { mutableStateOf(preferences.getString(PREF_NICKNAME, "") ?: "") }
     var screen by remember { mutableStateOf(AppScreen.HOME) }
     var status by remember { mutableStateOf("") }
+    val notificationPermissionRequested = remember { AtomicBoolean(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* The foreground service still works if drawer notifications are denied. */ }
+
+    fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            notificationPermissionRequested.compareAndSet(false, true)
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     var hostAddress by remember { mutableStateOf("Определяем адрес Wi-Fi…") }
+    var hostRemoteAddress by remember { mutableStateOf<String?>(null) }
     var joinAddress by remember { mutableStateOf("") }
     var pendingPeer by remember { mutableStateOf<PendingPeer?>(null) }
     var session by remember { mutableStateOf<NativeSessionInfo?>(null) }
@@ -224,11 +239,19 @@ private fun SuperNovaApp(context: Context) {
                 val incoming = try {
                     NativeBridge.nativeReceiveMessage(sessionInfo.sessionId, 700)
                 } catch (error: Exception) {
-                    handler.post { status = error.message ?: "Соединение потеряно" }
+                    activeSessionId.compareAndSet(sessionInfo.sessionId, -1L)
+                    handler.post {
+                        status = error.message ?: "Соединение потеряно"
+                        ConnectionForegroundService.stop(context)
+                    }
                     break
                 }
                 if (incoming == null) {
-                    handler.post { status = "Собеседник отключился." }
+                    activeSessionId.compareAndSet(sessionInfo.sessionId, -1L)
+                    handler.post {
+                        status = "Собеседник отключился."
+                        ConnectionForegroundService.stop(context)
+                    }
                     break
                 }
                 if (incoming.isNotEmpty()) {
@@ -248,6 +271,7 @@ private fun SuperNovaApp(context: Context) {
             return
         }
         handler.post {
+            ConnectionForegroundService.update(context, "Защищённое соединение с @${info.peerName}")
             session = info
             fingerprintInput = ""
             chatLines = emptyList()
@@ -259,54 +283,76 @@ private fun SuperNovaApp(context: Context) {
 
     fun createRoom() {
         val cleanNick = saveNickname() ?: return
+        ConnectionForegroundService.start(context, "Создаём комнату")
+        requestNotificationPermissionIfNeeded()
         status = "Запускаем локальный сервер…"
+        hostRemoteAddress = null
         screen = AppScreen.HOST
         hostWanted.set(true)
-        background {
-            val response = JSONObject(NativeBridge.nativeStartHost(cleanNick, "0.0.0.0:$DEFAULT_PORT"))
-            val id = response.getLong("hostId")
-            activeHostId.set(id)
-            if (!alive.get() || !hostWanted.get()) {
-                activeHostId.compareAndSet(id, -1L)
-                runCatching { NativeBridge.nativeStopHost(id) }
-                return@background
-            }
-            discoveryHost.getAndSet(
-                LanDiscoveryHost(cleanNick) { message -> handler.post { status = message } },
-            )?.close()
-            val localIp = findHotspotIpv4()
-            handler.post {
-                hostAddress = localIp?.let { "$it:$DEFAULT_PORT" } ?: "IP не найден · порт $DEFAULT_PORT"
-                status = "Комната открыта. Ожидаем второго участника."
-            }
 
-            while (alive.get() && activeHostId.get() == id) {
-                val eventText = try {
-                    NativeBridge.nativePollHostEvent(id, 700)
-                } catch (_: Exception) {
-                    break
+        background {
+            try {
+                val response = JSONObject(
+                    NativeBridge.nativeStartHost(cleanNick, "0.0.0.0:$DEFAULT_PORT"),
+                )
+                val id = response.getLong("hostId")
+                activeHostId.set(id)
+                if (!alive.get() || !hostWanted.get()) {
+                    activeHostId.compareAndSet(id, -1L)
+                    runCatching { NativeBridge.nativeStopHost(id) }
+                    return@background
                 }
-                if (eventText.isNotBlank()) {
-                    val event = JSONObject(eventText)
-                    when (event.optString("type")) {
-                        "peer_request" -> {
-                            val request = PendingPeer(
-                                requestId = event.getLong("requestId"),
-                                nickname = event.getString("peerName"),
-                                address = event.getString("peerAddress"),
-                            )
-                            handler.post { pendingPeer = request }
-                        }
-                        "error" -> handler.post {
-                            status = event.optString("message", "Ошибка сетевого подключения")
+
+                discoveryHost.getAndSet(
+                    LanDiscoveryHost(cleanNick) { message -> handler.post { status = message } },
+                )?.close()
+                val localIp = findHotspotIpv4()
+                val meshIp = findMeshIpv4()
+                handler.post {
+                    ConnectionForegroundService.update(context, "Комната ожидает собеседника")
+                    hostAddress = localIp?.let { "$it:$DEFAULT_PORT" }
+                        ?: "IP не найден · порт $DEFAULT_PORT"
+                    hostRemoteAddress = meshIp?.let { "$it:$DEFAULT_PORT" }
+                    status = if (meshIp != null) {
+                        "Виртуальная сеть обнаружена. Удалённый участник должен быть в той же mesh-сети."
+                    } else {
+                        "Для подключения из другой сети установите и включите Tailscale, ZeroTier или NetBird."
+                    }
+                }
+
+                while (alive.get() && activeHostId.get() == id) {
+                    val eventText = try {
+                        NativeBridge.nativePollHostEvent(id, 700)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    if (eventText.isNotBlank()) {
+                        val event = JSONObject(eventText)
+                        when (event.optString("type")) {
+                            "peer_request" -> {
+                                val request = PendingPeer(
+                                    requestId = event.getLong("requestId"),
+                                    nickname = event.getString("peerName"),
+                                    address = event.getString("peerAddress"),
+                                )
+                                handler.post { pendingPeer = request }
+                            }
+                            "error" -> handler.post {
+                                status = event.optString("message", "Ошибка сетевого подключения")
+                            }
                         }
                     }
                 }
-            }
-            if (activeHostId.compareAndSet(id, -1L)) {
-                hostWanted.set(false)
-                discoveryHost.getAndSet(null)?.close()
-                handler.post { status = "Комната остановлена." }
+
+                if (activeHostId.compareAndSet(id, -1L)) {
+                    hostWanted.set(false)
+                    discoveryHost.getAndSet(null)?.close()
+                    ConnectionForegroundService.stop(context)
+                    handler.post { status = "Комната остановлена." }
+                }
+            } catch (error: Throwable) {
+                ConnectionForegroundService.stop(context)
+                throw error
             }
         }
     }
@@ -354,16 +400,24 @@ private fun SuperNovaApp(context: Context) {
 
     fun connectToRoom() {
         val cleanNick = saveNickname() ?: return
-        val address = joinAddress.trim()
-        if (!address.contains(":")) {
-            status = "Укажите IP и порт, например 192.168.43.1:9099."
+        val address = normalizeConnectionAddress(joinAddress)
+        if (address == null) {
+            status = "Введите IP или имя устройства, например 100.80.0.10:9099 или phone.example.ts.net:9099."
             return
         }
+        joinAddress = address
         screen = AppScreen.JOIN
+        ConnectionForegroundService.start(context, "Подключаемся к собеседнику")
+        requestNotificationPermissionIfNeeded()
         status = "Подключаемся и ждём подтверждения хоста…"
         background {
-            val info = NativeSessionInfo.fromJson(NativeBridge.nativeConnect(cleanNick, address))
-            enterSession(info)
+            try {
+                val info = NativeSessionInfo.fromJson(NativeBridge.nativeConnect(cleanNick, address))
+                enterSession(info)
+            } catch (error: Throwable) {
+                ConnectionForegroundService.stop(context)
+                throw error
+            }
         }
     }
 
@@ -395,6 +449,7 @@ private fun SuperNovaApp(context: Context) {
     fun stopAndReturnHome() {
         hostWanted.set(false)
         discoveryHost.getAndSet(null)?.close()
+        ConnectionForegroundService.stop(context)
         val hostId = activeHostId.getAndSet(-1L)
         val sessionId = activeSessionId.getAndSet(-1L)
         background {
@@ -411,6 +466,7 @@ private fun SuperNovaApp(context: Context) {
         onDispose {
             alive.set(false)
             hostWanted.set(false)
+            ConnectionForegroundService.stop(context)
             discoveryHost.getAndSet(null)?.close()
             val sessionId = activeSessionId.getAndSet(-1L)
             val hostId = activeHostId.getAndSet(-1L)
@@ -439,6 +495,7 @@ private fun SuperNovaApp(context: Context) {
             )
             AppScreen.HOST -> HostScreen(
                 address = hostAddress,
+                remoteAddress = hostRemoteAddress,
                 status = status,
                 onBack = { stopAndReturnHome() },
             )
@@ -585,8 +642,14 @@ private fun HomeScreen(
 }
 
 @Composable
-private fun HostScreen(address: String, status: String, onBack: () -> Unit) {
-    val qrPayload = remember(address) { buildJoinQr(address) }
+private fun HostScreen(
+    address: String,
+    remoteAddress: String?,
+    status: String,
+    onBack: () -> Unit,
+) {
+    val qrAddress = remoteAddress ?: address
+    val qrPayload = remember(qrAddress) { buildJoinQr(qrAddress) }
     Column(
         Modifier.fillMaxSize().padding(24.dp),
         verticalArrangement = Arrangement.Center,
@@ -603,7 +666,7 @@ private fun HostScreen(address: String, status: String, onBack: () -> Unit) {
         )
         Spacer(Modifier.height(12.dp))
         Text(
-            "Подключите второй телефон к этой точке доступа Wi-Fi.",
+            "Подключитесь к той же Wi-Fi или к той же виртуальной сети, например Tailscale, ZeroTier или NetBird.",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(20.dp))
@@ -630,13 +693,17 @@ private fun HostScreen(address: String, status: String, onBack: () -> Unit) {
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(Modifier.padding(16.dp)) {
                 Text(
-                    "Адрес для подключения",
+                    if (remoteAddress != null) "Адрес виртуальной сети" else "Адрес локальной сети",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(8.dp))
-                Text(address, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(qrAddress, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Text("TCP · Порт $DEFAULT_PORT", color = MaterialTheme.colorScheme.primary)
+                if (remoteAddress != null && address != "IP не найден · порт $DEFAULT_PORT") {
+                    Spacer(Modifier.height(6.dp))
+                    Text("Wi-Fi: $address", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
         Spacer(Modifier.height(12.dp))
@@ -661,7 +728,7 @@ private fun JoinScreen(
         TextButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = null); Text("  Назад") }
         Text("Подключиться", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
-        Text("Введите IP телефона, который создал комнату.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("Введите адрес в той же Wi-Fi или виртуальной сети (например, Tailscale).", color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(20.dp))
         OutlinedButton(onClick = onScanQr, modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Default.QrCodeScanner, contentDescription = null)
@@ -701,8 +768,8 @@ private fun JoinScreen(
             value = address,
             onValueChange = onAddressChange,
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("IP:порт") },
-            placeholder = { Text("192.168.43.1:9099") },
+            label = { Text("IP или имя устройства:порт") },
+            placeholder = { Text("100.80.0.10:9099") },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, capitalization = KeyboardCapitalization.None),
         )
@@ -745,16 +812,13 @@ private fun createQrBitmap(payload: String): Bitmap {
 }
 
 private fun buildJoinQr(address: String): String? {
-    val parts = address.split(":")
-    if (parts.size != 2) return null
-    val host = parts[0]
-    val port = parts[1].toIntOrNull() ?: return null
-    if (!isPrivateIpv4(host) || port !in 1..65535) return null
+    val endpoint = parseHostPort(address, DEFAULT_PORT) ?: return null
+    if (!isValidConnectHost(endpoint.host) || endpoint.port !in 1..65535) return null
     return JSONObject()
         .put("app", "SuperNova")
         .put("version", 1)
-        .put("host", host)
-        .put("port", port)
+        .put("host", endpoint.host)
+        .put("port", endpoint.port)
         .toString()
 }
 
@@ -768,22 +832,8 @@ private fun parseJoinQr(rawValue: String): String? {
 
     val host = payload.optString("host").trim()
     val port = payload.optInt("port", -1)
-    if (!isPrivateIpv4(host) || port !in 1..65535) return null
-    return "$host:$port"
-}
-
-private fun isPrivateIpv4(value: String): Boolean {
-    val octets = value.split(".")
-    if (octets.size != 4) return false
-    val numbers = octets.map { part ->
-        if (part.isEmpty() || !part.all(Char::isDigit)) return false
-        part.toIntOrNull()?.takeIf { it in 0..255 } ?: return false
-    }
-    val first = numbers[0]
-    val second = numbers[1]
-    return first == 10 ||
-        (first == 172 && second in 16..31) ||
-        (first == 192 && second == 168)
+    if (!isValidConnectHost(host) || port !in 1..65535) return null
+    return if (host.contains(':')) "[$host]:$port" else "$host:$port"
 }
 
 
@@ -1106,3 +1156,28 @@ private fun findHotspotIpv4(): String? {
         null
     }
 }
+
+/** Finds an IPv4 address assigned to a common mesh-VPN/tunnel interface. */
+private fun findMeshIpv4(): String? {
+    return try {
+        val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
+            .filter { network ->
+                if (!network.isUp || network.isLoopback) return@filter false
+                val name = network.name.lowercase()
+                name.contains("tun") || name.contains("tailscale") ||
+                    name.contains("wireguard") || name.contains("netbird") ||
+                    name.startsWith("wg") || name.startsWith("zt")
+            }
+        interfaces.asSequence()
+            .flatMap { Collections.list(it.inetAddresses).asSequence() }
+            .filterIsInstance<Inet4Address>()
+            .firstOrNull { address ->
+                !address.isLoopbackAddress && !address.isLinkLocalAddress &&
+                    address.hostAddress != "0.0.0.0" && address.hostAddress != "100.100.100.100"
+            }
+            ?.hostAddress
+    } catch (_: Exception) {
+        null
+    }
+}
+

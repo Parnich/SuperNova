@@ -14,8 +14,8 @@ android {
         // different purposes; compiling against API 37 does not opt into
         // Android 17 runtime behavior by itself.
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.5.0"
     }
 
     sourceSets["main"].jniLibs.srcDir("src/main/jniLibs")
